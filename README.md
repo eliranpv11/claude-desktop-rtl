@@ -118,12 +118,44 @@ dev/        Real-browser fixture for verifying the DOM/CSS layer
 ## ✅ Verify & uninstall
 
 ```powershell
-.\windows\patch.ps1 -Status     # install model · patched? · backup present? · watcher?
-.\windows\patch.ps1 -Verify     # asar payload marker + certificate check (read-only)
+.\windows\patch.ps1 -Status     # install model · asar patched? · claude.exe signature · healthy? · backup · watcher
+.\windows\patch.ps1 -Verify     # asar payload marker + signature/certificate check (read-only)
 .\windows\patch.ps1 -Restore    # put the validated backups back, remove the local cert
 ```
 
+A healthy install reports **`healthy`** = `True` — that means *both* halves landed: the payload is in `app.asar` **and** `claude.exe` carries the matching signature. The `asar patched` line alone is **not** enough.
+
 In the console (browser or desktop devtools), `__claudeRtlDiag()` returns the payload `version`, the `booted` flag, and counts of `processed` and `rtlBlocks`.
+
+---
+
+## 🩺 Troubleshooting
+
+### Cowork / scheduled tasks stopped working after an update
+
+**Symptom:** Cowork won't start and scheduled tasks silently stop firing. `logs/main.log` repeats `startVM failed: Error: RPC pipe closed`, and `logs/cowork_vm_node.log` shows `signature verification failed: client executable is not signed`.
+
+**Cause:** a **half-patch**. A patch has two halves — the payload in `app.asar`, *and* `claude.exe` fuse-flipped **and re-signed** so `cowork-svc` still trusts it. If a background re-patch failed midway (e.g. you reopened Claude while it ran), the app can be left with the payload applied but `claude.exe` left unsigned, so `cowork-svc` rejects it and the VM never starts.
+
+**Check it:**
+
+```powershell
+.\windows\patch.ps1 -Status
+```
+
+The tell is `asar patched` = `True` while `healthy` = `False`, with the `claude.exe sig` line reporting `HashMismatch (modified but never re-signed…)`.
+
+> A second, rarer variant reports `Valid (PRISTINE, CA-signed; the claude.exe half of the patch is absent)`. That one means Claude **won't launch at all** — the integrity fuse is back on over a modified asar. The same fix applies.
+
+**Fix it:**
+
+```powershell
+.\windows\patch.ps1 -Repatch
+```
+
+Then confirm `healthy` = `True`, and that `logs/cowork_vm_node.log` reaches `[VM:start] Startup complete` with no further `not signed` lines.
+
+> **Fixed in v0.6.1** — the watcher now checks real health (payload **and** signature) instead of the payload marker alone, and repairs a half-patch automatically the next time Claude is closed. It still never force-closes a running Claude. Upgrading applies the fix to the background watcher too.
 
 ---
 

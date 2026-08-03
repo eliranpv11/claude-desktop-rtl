@@ -7,6 +7,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] — 2026-08-03
+
+### Fixed
+- **The watcher no longer mistakes a HALF-PATCH for a finished one — the bug that
+  silently killed Cowork and every scheduled task.** A patch has two byte-level halves
+  that must both land: the RTL payload in `app.asar`, **and** `claude.exe` fuse-flipped
+  **and re-signed** so `cowork-svc` still trusts it. If a quiet/staged re-patch failed
+  in Phase 3 (cert/re-sign) and a reopened Claude re-locked the files, the rollback
+  could not revert the already-injected asar — stranding the app half-patched: asar
+  marker present, but `claude.exe` carrying a broken signature (fuse flipped ⇒
+  `HashMismatch`, never re-signed). `cowork-svc` then rejects the client via
+  `WinVerifyTrust` (`signature verification failed: client executable is not signed`),
+  the Cowork VM never starts (`RPC pipe closed`), and **every VM-hosted scheduled task
+  silently stops firing** — all while the asar marker still says "patched". The
+  watcher's health check was asar-marker-only (`Test-AsarPatched`), so it saw the
+  marker, declared "nothing to do", and the broken state became **permanent**.
+  - New `Test-PatchHealthy`: healthy = asar patched **and**, where `cowork-svc` exists,
+    `claude.exe` carries **our** signature. The check keys on signer identity, which
+    separates all three states in one call with no extra I/O — the original Anthropic
+    signature is CA-issued (`Issuer` = DigiCert ≠ `Subject`) while ours is self-signed
+    (`Issuer` = `Subject`):
+    | `claude.exe` state | Verdict |
+    | --- | --- |
+    | `Valid`, `Issuer` = `Subject` | patched and re-signed — the exe half landed |
+    | `Valid`, `Issuer` ≠ `Subject` | pristine — the exe half is **absent** |
+    | `HashMismatch` / `NotSigned` | modified but never re-signed — the exe half **broke** |
+  - This closes **both** stranded states, not just the one that bit. The second is worse
+    and was equally invisible: if a rollback restores a pristine `claude.exe` but cannot
+    revert the patched asar, the ASAR-integrity fuse is back **on** over a modified asar
+    and **Claude will not launch at all** — yet the old marker-only check called it
+    "patched, nothing to do".
+  - The auto-watcher (case B), the staged pre-patch check (case A), and the quiet-mode
+    early-return guard in `Install-Patch` all now gate on health, not the bare marker.
+  - New **case B2**: a detected half-patch is repaired like an unpatched one — never
+    force-kill a running Claude (notify + heal on next close); when Claude is closed,
+    re-run the full patch to re-sign `claude.exe` and restore the cert dance.
+  - **The cardinal rule still holds.** A quiet rollback blocked by a re-locked
+    `claude.exe` does **not** force-close the running Claude to finish the job — it logs
+    the stranded state loudly and lets the next tick after Claude is closed repair it,
+    which the completed health check now guarantees. The real failure reason is written
+    to `watcher.log` (it was previously discarded in quiet mode).
+  - **No new background cost.** `Get-AuthenticodeSignature` hashes the entire ~222 MB
+    `claude.exe` (measured: ~6.2 s), so the 5-minute watcher tick memoizes the verdict
+    against `(path, length, LastWriteTimeUtc)` and re-hashes only when one moves. A warm
+    tick measures the same as before this change. Read-only modes never use the cache and
+    write nothing, preserving the "`-Status`/`-Verify` never modify anything" contract.
+  - `-Status` / `-Verify` now name the actual failure mode (`Valid (signed by the RTL
+    certificate)` · `Valid (PRISTINE, CA-signed; the claude.exe half of the patch is
+    absent)` · `HashMismatch (…the Cowork VM will refuse it -> run -Repatch)`) and both
+    report a `healthy` line, so a half-patch is visible instead of hidden behind the marker.
+
+### Fixed (also)
+- **Watcher back-off cooldown was off by the machine's UTC offset.** `Set-Fail` stamps UTC
+  round-trip (`'o'`, trailing `Z`), but a bare `[datetime]` cast converts that to **local**
+  time (`Kind=Local`); subtracting it from a UTC "now" skewed the elapsed hours by the local
+  offset (measured here: **−3 h**, silently stretching the 6 h cooldown to 9 h). All three
+  back-off sites now share `Get-FailAgeHours`, which parses with `RoundtripKind`.
+
 ## [0.6.0] — 2026-07-17
 
 ### Added

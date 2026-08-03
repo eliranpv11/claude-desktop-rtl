@@ -125,14 +125,52 @@ dev/        Real-browser fixture for verifying the DOM/CSS layer
 </div>
 
 ```powershell
-.\windows\patch.ps1 -Status     # מודל התקנה · מותקן? · יש גיבוי? · watcher?
-.\windows\patch.ps1 -Verify     # בדיקת סימן ההזרקה + התעודה (קריאה בלבד)
+.\windows\patch.ps1 -Status     # מודל התקנה · asar מותקן? · חתימת claude.exe · תקין? · גיבוי · watcher
+.\windows\patch.ps1 -Verify     # בדיקת סימן ההזרקה + החתימה/התעודה (קריאה בלבד)
 .\windows\patch.ps1 -Restore    # מחזיר את הגיבויים המאומתים, מסיר את התעודה המקומית
 ```
 
 <div dir="rtl">
 
+התקנה תקינה מדווחת **`healthy`** = `True` — כלומר *שני* החצאים נחתו: ה-payload נמצא ב-`app.asar` **וגם** ל-`claude.exe` יש החתימה התואמת. השורה `asar patched` לבדה **אינה** מספיקה.
+
 בקונסול (בדפדפן או ב-devtools של הדסקטופ), `__claudeRtlDiag()` מחזיר את גרסת ה-payload, את הדגל `booted`, וספירות של `processed` ו-`rtlBlocks`.
+
+## 🩺 פתרון תקלות
+
+### Cowork ומשימות מתוזמנות הפסיקו לעבוד אחרי עדכון
+
+**התסמין:** Cowork לא עולה ומשימות מתוזמנות מפסיקות לרוץ בשקט. ב-`logs/main.log` חוזר `startVM failed: Error: RPC pipe closed`, וב-`logs/cowork_vm_node.log` מופיע `signature verification failed: client executable is not signed`.
+
+**הסיבה:** **חצי-פאץ'**. לפאץ' יש שני חצאים — ה-payload בתוך `app.asar`, **וגם** `claude.exe` שעבר כיבוי fuse **וחתימה מחדש** כדי ש-`cowork-svc` ימשיך לסמוך עליו. אם פאץ' רקע נכשל באמצע (למשל פתחתם את Claude בזמן שהוא רץ), האפליקציה עלולה להישאר עם ה-payload מוחל אבל `claude.exe` לא חתום — ואז `cowork-svc` דוחה אותו וה-VM לעולם לא עולה.
+
+**איך בודקים:**
+
+</div>
+
+```powershell
+.\windows\patch.ps1 -Status
+```
+
+<div dir="rtl">
+
+הסימן הוא `asar patched` = `True` בזמן ש-`healthy` = `False`, והשורה `claude.exe sig` מדווחת `HashMismatch (modified but never re-signed…)`.
+
+> יש גרסה שנייה ונדירה יותר שמדווחת `Valid (PRISTINE, CA-signed; the claude.exe half of the patch is absent)`. במצב הזה Claude **לא ייפתח בכלל** — ה-fuse של בדיקת התקינות חזר לפעול מעל asar ששונה. אותו תיקון פותר גם אותה.
+
+**איך מתקנים:**
+
+</div>
+
+```powershell
+.\windows\patch.ps1 -Repatch
+```
+
+<div dir="rtl">
+
+לאחר מכן ודאו `healthy` = `True`, ושב-`logs/cowork_vm_node.log` מופיע `[VM:start] Startup complete` בלי שורות `not signed` נוספות.
+
+> **תוקן בגרסה 0.6.1** — ה-watcher בודק כעת תקינות אמיתית (payload **וגם** חתימה) במקום סימן ה-payload בלבד, ומתקן חצי-פאץ' אוטומטית בפעם הבאה ש-Claude נסגר. הוא עדיין לעולם לא סוגר בכוח Claude שרץ. שדרוג מחיל את התיקון גם על ה-watcher שרץ ברקע.
 
 ## ⚖️ מגבלות
 

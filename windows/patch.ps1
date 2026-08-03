@@ -675,6 +675,72 @@ function Test-AsarPatched([string]$Asar) {
     } catch { return $false }
 }
 
+# Is claude.exe signed by OUR patch certificate (as opposed to pristine, or broken)?
+#
+# This single predicate distinguishes all three states, because the ORIGINAL Anthropic
+# signature is CA-issued (Issuer = DigiCert, != Subject) while ours is self-signed
+# (Issuer = Subject, cloned subject + public copy in LocalMachine\Root):
+#   * Valid + Issuer=Subject  -> we patched and re-signed it     (the exe half landed)
+#   * Valid + Issuer!=Subject -> pristine, CA-signed             (the exe half is ABSENT)
+#   * HashMismatch/NotSigned  -> modified but never re-signed    (the exe half BROKE)
+# Status='Valid' alone is exactly the WinVerifyTrust verdict cowork-svc computes, and the
+# issuer test adds the "is this OUR signature" half for free -- no extra file I/O.
+#
+# -Cached is for the 5-minute watcher tick ONLY. Get-AuthenticodeSignature hashes the
+# ENTIRE ~222MB claude.exe (measured: ~6.2s), so verifying it every tick would burn ~2%
+# of a core forever. The exe only changes when we patch it or an update swaps in a new
+# folder, so the watcher memoizes the verdict against (path, length, LastWriteTimeUtc)
+# and re-hashes only when one of those moves. Read-only modes NEVER pass -Cached: they
+# do the real check and write nothing, preserving the "-Status/-Verify never modify
+# anything" contract.
+function Test-RtlSignature([string]$Exe, [switch]$Cached) {
+    if (-not (Test-Path $Exe)) { return $false }
+    $measure = {
+        try {
+            $sig = Get-AuthenticodeSignature -FilePath $Exe
+            if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) { return $false }
+            return ($sig.SignerCertificate.Issuer -eq $sig.SignerCertificate.Subject)
+        } catch { return $false }
+    }
+    if (-not $Cached) { return (& $measure) }
+
+    $key = try { $fi = Get-Item -LiteralPath $Exe; '{0}|{1}|{2}' -f $Exe, $fi.Length, $fi.LastWriteTimeUtc.Ticks } catch { $null }
+    if (-not $key) { return (& $measure) }
+    $cacheFile = Join-Path $script:StateDir 'sig-cache.json'
+    try {
+        if (Test-Path $cacheFile) {
+            $c = Get-Content $cacheFile -Raw | ConvertFrom-Json
+            if ($c -and $c.key -eq $key) { return [bool]$c.valid }
+        }
+    } catch {}
+    $valid = & $measure
+    try {
+        if (-not (Test-Path $script:StateDir)) { New-Item -ItemType Directory -Path $script:StateDir -Force | Out-Null }
+        @{ key = $key; valid = [bool]$valid } | ConvertTo-Json | Set-Content -Path $cacheFile -Encoding ASCII
+    } catch {}
+    return $valid
+}
+
+# WHY this exists: the asar marker alone is NOT proof the install is HEALTHY. A patch has
+# two byte-level halves that must BOTH land -- (1) the RTL payload injected into app.asar,
+# and (2) claude.exe fuse-flipped AND re-signed so cowork-svc still trusts it. A failed
+# quiet/staged re-patch can strand EITHER half, and the rollback cannot always undo it if a
+# reopened Claude re-locks the files. Both stranded states are silent killers:
+#   * asar patched + exe modified-but-unsigned -> cowork-svc rejects the client via
+#     WinVerifyTrust ("client executable is not signed"), the Cowork VM never starts
+#     ("RPC pipe closed"), and every VM-hosted scheduled task stops firing.
+#   * asar patched + exe PRISTINE (rollback restored the exe but not the asar) -> the
+#     ASAR-integrity fuse is back ON over a modified asar, so Claude will not launch AT ALL.
+# The old marker-only check reported BOTH as "patched, nothing to do", making them
+# permanent. Health therefore means: asar patched AND, where a verifier exists, claude.exe
+# carries OUR signature. Installs with no cowork-svc never get the cert dance at all (a
+# fuse-only HashMismatch there is expected), so the marker suffices for them.
+function Test-PatchHealthy([object]$Claude, [switch]$Cached) {
+    if (-not (Test-AsarPatched $Claude.Asar)) { return $false }
+    if (-not ($Claude.CoworkSvc) -or -not (Test-Path $Claude.CoworkSvc)) { return $true }
+    return (Test-RtlSignature $Claude.Exe -Cached:$Cached)
+}
+
 function Get-Status {
     $claude = Find-ClaudeInstall
     if (-not $claude) { Write-Err 'Claude not found.'; return }
@@ -683,11 +749,30 @@ function Get-Status {
     Write-Host ("  version       : {0}" -f $claude.Version)
     Write-Host ("  app dir       : {0}" -f $claude.AppDir)
     Write-Host ("  payload built : {0}" -f (Test-Path $script:PayloadJs))
-    Write-Host ("  patched       : {0}" -f (Test-AsarPatched $claude.Asar))
+    Write-Host ("  asar patched  : {0}" -f (Test-AsarPatched $claude.Asar))
+    if (Test-Path $claude.CoworkSvc) {
+        Write-Host ("  claude.exe sig: {0}" -f (Get-ExeSigDisplay $claude.Exe))
+    }
+    Write-Host ("  healthy       : {0} (asar payload + the matching claude.exe signature)" -f (Test-PatchHealthy $claude))
     Write-Host ("  backup asar   : {0}" -f (Test-Path "$($claude.Asar)$script:BakSuffix"))
     $watch = Get-ScheduledTask -TaskName $script:TaskName -ErrorAction SilentlyContinue
     Write-Host ("  auto re-patch : {0}" -f ([bool]$watch))
     Write-Host ("  RTL certs     : {0} (should be 1 when patched, 0 when restored)" -f (Get-RtlCertCount))
+}
+
+# Human-readable claude.exe signature verdict, naming the ACTUAL failure mode rather than
+# a bare status code -- the three states are diagnosed very differently by a user.
+function Get-ExeSigDisplay([string]$Exe) {
+    try {
+        $sig = Get-AuthenticodeSignature -FilePath $Exe
+        if ($sig.Status -ne 'Valid') {
+            return ("{0} (modified but never re-signed; the Cowork VM will refuse it -> run -Repatch)" -f $sig.Status)
+        }
+        if ($sig.SignerCertificate -and $sig.SignerCertificate.Issuer -eq $sig.SignerCertificate.Subject) {
+            return 'Valid (signed by the RTL certificate)'
+        }
+        return 'Valid (PRISTINE, CA-signed; the claude.exe half of the patch is absent)'
+    } catch { return 'unknown' }
 }
 
 # Count our self-signed certs across both machine stores (accumulation check).
@@ -710,11 +795,14 @@ function Test-Verify {
     $asarOk = Test-AsarPatched $claude.Asar
     Write-Host ("  asar payload marker : {0}" -f $asarOk)
     if (Test-Path $claude.CoworkSvc) {
+        Write-Host ("  claude.exe signature: {0}" -f (Get-ExeSigDisplay $claude.Exe))
         $rootHas = (Get-ChildItem 'Cert:\LocalMachine\Root' -ErrorAction SilentlyContinue |
             Where-Object { $_.FriendlyName -eq 'Claude_RTL_SelfSigned' } | Measure-Object).Count -gt 0
         Write-Host ("  rtl cert in Root    : {0}" -f $rootHas)
     }
-    return $asarOk
+    $healthy = Test-PatchHealthy $claude
+    Write-Host ("  healthy             : {0}" -f $healthy)
+    return $healthy
 }
 
 # --------------------------------------------------------------------------
@@ -852,6 +940,18 @@ function Get-Fail {
     if (-not (Test-Path $script:FailFile)) { return $null }
     try { return (Get-Content $script:FailFile -Raw | ConvertFrom-Json) } catch { return $null }
 }
+
+# Hours since a Set-Fail stamp. Set-Fail writes UTC round-trip ('o', trailing 'Z'), but a
+# bare [datetime] cast CONVERTS that to LOCAL time (Kind=Local) -- subtracting it from a UTC
+# 'now' then skews the result by the machine's UTC offset (measured here: -3h, silently
+# stretching the 6h cooldown to 9h). RoundtripKind preserves Kind=Utc so both sides are UTC.
+function Get-FailAgeHours($Fail) {
+    try {
+        $t = [datetime]::Parse($Fail.at, [Globalization.CultureInfo]::InvariantCulture,
+                               [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+        return ((Get-Date).ToUniversalTime() - $t).TotalHours
+    } catch { return 999 }
+}
 function Set-Fail([string]$Version) {
     $prev = Get-Fail
     $count = if ($prev -and $prev.version -eq $Version) { [int]$prev.count + 1 } else { 1 }
@@ -934,7 +1034,7 @@ function Invoke-AutoPatch {
     $staged = Find-StagedClaudeUpdate $active
     if ($staged) {
         $sver = "$($staged.Version)"
-        if (Test-AsarPatched $staged.Asar) {
+        if (Test-PatchHealthy $staged -Cached) {
             Write-WatchLog "auto: staged update v$sver already pre-patched; waiting for you to apply it."
             return
         }
@@ -955,7 +1055,7 @@ function Invoke-AutoPatch {
         } catch {}
         $fs = Get-Fail
         if ($fs -and $fs.version -eq $sver -and [int]$fs.count -ge $script:MaxAttempts) {
-            $sinceHrs = try { ((Get-Date).ToUniversalTime() - [datetime]$fs.at).TotalHours } catch { 999 }
+            $sinceHrs = Get-FailAgeHours $fs
             if ($sinceHrs -lt $script:CooldownHrs) { Write-WatchLog "auto: staged v$sver in back-off; skipping."; return }
         }
         Write-WatchLog "auto: STAGED update v$sver detected (active is v$ver) -> pre-patching it now; the running v$ver stays untouched..."
@@ -970,9 +1070,9 @@ function Invoke-AutoPatch {
         return
     }
 
-    # B) Active already patched? Nothing to do. Converge the cert store back to ONE
-    #    cert (a just-activated pre-patch can leave the old version's cert behind).
-    if (Test-AsarPatched $active.Asar) {
+    # B) Active fully patched AND healthy? Nothing to do. Converge the cert store back
+    #    to ONE cert (a just-activated pre-patch can leave the old version's cert behind).
+    if (Test-PatchHealthy $active -Cached) {
         Clear-Fail; Clear-Toast
         try {
             if ((Get-RtlCertCount) -gt 1) {
@@ -980,6 +1080,39 @@ function Invoke-AutoPatch {
                 if ($keep) { Remove-RtlCerts $keep; Write-WatchLog 'auto: pruned stale RTL cert(s) after activation; kept the active signer.' }
             }
         } catch {}
+        return
+    }
+
+    # B2) HALF-PATCH: the asar marker is present but claude.exe is NOT validly signed
+    #     (a prior quiet/staged re-patch failed in Phase 3 and a reopened Claude blocked
+    #     the rollback). cowork-svc rejects the unsigned claude.exe, the Cowork VM never
+    #     starts, and every VM-hosted scheduled task silently stops. The OLD check saw
+    #     the marker and returned "done", so this state was invisible and PERMANENT.
+    #     Treat it exactly like "unpatched": never force-kill a running Claude (notify +
+    #     heal on next close), but when Claude is closed, re-run the full patch so
+    #     claude.exe is re-signed and the cert dance is restored -> Cowork works again.
+    if (Test-AsarPatched $active.Asar) {
+        if (Test-AsarLocked $active.Asar) {
+            $toasted = ''
+            if (Test-Path $script:ToastFile) { try { $toasted = (Get-Content $script:ToastFile -Raw).Trim() } catch {} }
+            if ($toasted -ne $ver) { Show-RtlToast $ver; Set-Content -Path $script:ToastFile -Value $ver -Encoding ASCII }
+            Write-WatchLog "auto: v$ver HALF-PATCHED (asar OK but claude.exe signature invalid -> Cowork VM refused) + Claude running -> notified; re-syncs on next close. No forced restart."
+            return
+        }
+        $fail = Get-Fail
+        if ($fail -and $fail.version -eq $ver -and [int]$fail.count -ge $script:MaxAttempts) {
+            $sinceHrs = Get-FailAgeHours $fail
+            if ($sinceHrs -lt $script:CooldownHrs) { Write-WatchLog "auto: v$ver half-patch repair in back-off; skipping."; return }
+        }
+        Write-WatchLog "auto: v$ver HALF-PATCHED + Claude closed -> repairing (re-sign claude.exe + restore cert dance)..."
+        try {
+            Install-Patch $active -NoStop
+            Clear-Fail; Clear-Toast
+            Write-WatchLog "auto: half-patch repaired (v$ver); claude.exe re-signed, Cowork VM will accept it again."
+        } catch {
+            if ($_.Exception.Message -like '*another patch is in progress*') { Write-WatchLog 'auto: half-patch repair deferred (another patch operation is running).' }
+            else { Set-Fail $ver; Write-WatchLog "auto: half-patch repair failed: $($_.Exception.Message)" }
+        }
         return
     }
 
@@ -999,7 +1132,7 @@ function Invoke-AutoPatch {
     # Back-off on a genuinely unpatchable active version.
     $fail = Get-Fail
     if ($fail -and $fail.version -eq $ver -and [int]$fail.count -ge $script:MaxAttempts) {
-        $sinceHrs = try { ((Get-Date).ToUniversalTime() - [datetime]$fail.at).TotalHours } catch { 999 }
+        $sinceHrs = Get-FailAgeHours $fail
         if ($sinceHrs -lt $script:CooldownHrs) { return }
     }
 
@@ -1046,8 +1179,10 @@ function Install-Patch([object]$Claude, [switch]$NoStop, [switch]$Staged) {
         if (-not $owned) { $mtx.Dispose(); throw 'timed out waiting for the other patch to finish.' }
     }
     try {
-    # Under the lock, another run may have just applied RTL -- do not undo it.
-    if ($quiet -and (Test-AsarPatched $Claude.Asar)) { return }
+    # Under the lock, another run may have just applied RTL -- do not undo it. Gate on
+    # real HEALTH, not the asar marker alone: a half-patch (marker present but claude.exe
+    # not validly signed) must fall through and be repaired, not mistaken for "done".
+    if ($quiet -and (Test-PatchHealthy $Claude -Cached)) { return }
     # Pause the watcher task so a scheduled tick cannot collide with this install.
     # (Staged runs FROM the watcher, so it must not disable its own task.)
     if (-not $quiet) { Disable-ScheduledTask -TaskName $script:TaskName -ErrorAction SilentlyContinue | Out-Null }
@@ -1114,9 +1249,32 @@ function Install-Patch([object]$Claude, [switch]$NoStop, [switch]$Staged) {
             if ($ans -ne 'n' -and $ans -ne 'N') { Install-Watcher }
         }
     } catch {
-        if (-not $quiet) { Write-Err "Install failed: $($_.Exception.Message)"; Write-Warn2 'Rolling back to originals...' }
-        if ($Staged) { Write-WatchLog "staged: pre-patch FAILED ($($_.Exception.Message)); rolling the staged folder back to pristine so it still launches cleanly." }
+        $reason = $_.Exception.Message
+        if (-not $quiet) { Write-Err "Install failed: $reason"; Write-Warn2 'Rolling back to originals...' }
+        elseif (-not $Staged) { Write-WatchLog "auto: patch FAILED before completion ($reason); rolling back to pristine." }
+        if ($Staged) { Write-WatchLog "staged: pre-patch FAILED ($reason); rolling the staged folder back to pristine so it still launches cleanly." }
         Restore-FromBackups $Claude -Rollback | Out-Null
+        # A quiet rollback can itself be blocked: if a reopened Claude re-locked the
+        # files, Restore-FromBackups skips the locked target and leaves claude.exe
+        # HALF-MODIFIED (fuse flipped, signature broken) -- a persistent half-patch, the
+        # exact trap this whole fix removes. The exe is ALREADY broken here, so
+        # completing the rollback is strictly safer than leaving it: stop ONLY this
+        # install's claude.exe (Stop-ClaudeProcs excludes the Claude Code CLI and other
+        # installs) and restore once more, so the live files return to a valid state and
+        # the next tick sees a clean slate. Non-staged only: a staged rollback never
+        # touches the running (old) version.
+        # A quiet rollback can itself be blocked: if a reopened Claude re-locked the files,
+        # Restore-FromBackups skips the locked target and the app is left in a stranded
+        # state. We deliberately do NOT force-kill the running Claude to finish the job --
+        # "never force-close a running Claude" is this watcher's cardinal rule, and doing
+        # so would destroy the user's live session to fix a file they are not using yet.
+        # It is no longer necessary either: Test-PatchHealthy now recognises BOTH stranded
+        # states (unsigned exe, and pristine-exe-over-patched-asar), so the very next quiet
+        # tick after Claude is closed repairs it automatically. Record it loudly instead --
+        # a silent stranded state is what made the original bug permanent.
+        if ($quiet -and -not $Staged -and -not (Test-PatchHealthy $Claude) -and (Test-AsarPatched $Claude.Asar)) {
+            Write-WatchLog 'auto: WARNING rollback was blocked (a reopened Claude re-locked the files); the app is left stranded. NOT force-closing Claude -- the next tick after Claude is closed repairs it automatically.'
+        }
         if ($Staged) {
             # NEVER purge the RUNNING (old) version's cert -- it is still in use. Keep
             # that thumbprint; purge only our orphaned staged mint (its key IS wiped).
