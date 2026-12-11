@@ -6,8 +6,9 @@
 // Responsibilities (why a dedicated Node injector beats an inline PowerShell loop):
 //   * Prepend the RTL payload to every RENDERER bundle under .vite/build, but
 //     NOT to the main-process entry (package.json "main") — the DOM payload in
-//     the main process causes a black-screen launch. The main entry gets ONLY a
-//     tiny force-ui-direction=ltr switch so RTL OS locales don't flip the chrome.
+//     the main process causes a black-screen launch. The main entry gets ONLY two
+//     tiny switches, force-ui-direction=ltr and lang=en-US, so RTL OS locales
+//     don't flip the chrome.
 //   * Idempotent: files already carrying the payload marker are skipped.
 //   * Fails LOUD on any layout surprise (missing .vite/build, missing main), so
 //     a Claude restructure can never silently produce a half-patched app.
@@ -20,7 +21,9 @@ import path from 'node:path';
 const MARKER = 'claude-rtl-payload';
 const MAIN_SWITCH =
   ";(function(){try{var e=require('electron');e&&e.app&&e.app.commandLine&&" +
-  "e.app.commandLine.appendSwitch('force-ui-direction','ltr');}catch(_){}})();\n";
+  "(e.app.commandLine.appendSwitch('force-ui-direction','ltr')," +
+  // Claude 19+ mirrors the whole frame when the app locale is RTL; the locale comes from the Windows language list.
+  "e.app.commandLine.appendSwitch('lang','en-US'));}catch(_){}})();\n";
 
 // The sidebar "Claude Design" surface is a bare BrowserWindow that loads a REMOTE
 // claude.ai page with NO preload, so none of our renderer bundles run in it -> no
