@@ -157,6 +157,20 @@ Then confirm `healthy` = `True`, and that `logs/cowork_vm_node.log` reaches `[VM
 
 > **Fixed in v0.6.1** — the watcher now checks real health (payload **and** signature) instead of the payload marker alone, and repairs a half-patch automatically the next time Claude is closed. It still never force-closes a running Claude. Upgrading applies the fix to the background watcher too.
 
+### The sidebar moved to the right after Claude 19
+
+**Symptom:** after Claude Desktop updates to v19.9903.0 or later, the sidebar sits on the right side of the window, even with the interface language set to English.
+
+**Cause:** Claude 19 mirrors its whole frame when the app locale is right-to-left, and Chromium takes that locale from the Windows language list. Hebrew or Arabic listed first is enough.
+
+**Fix it:** update to v0.6.2. Run the install line again, choose **1**, and answer **Y** to the auto re-patch question:
+
+```powershell
+irm https://raw.githubusercontent.com/eliranpv11/claude-desktop-rtl/main/install.ps1 | iex
+```
+
+> **Fixed in v0.6.2:** the patch now starts Claude with `lang=en-US`, so the frame stays left-to-right while Hebrew text is still directed per block. An existing install does not update itself, so run the install line once more.
+
 ---
 
 ## ⚖️ Limitations
