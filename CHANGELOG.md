@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Claude Desktop 19 no longer moves the sidebar to the right on Hebrew/Arabic
+  Windows.** Starting with v19.9903.0, Claude mirrors its whole frame when the app
+  locale is `ar`, `fa`, `he`, `iw` or `ur`. Chromium takes that locale from the
+  Windows language list, so a machine with Hebrew listed first runs Claude with
+  `--lang=he` even when the interface language is English. `force-ui-direction=ltr`
+  only un-mirrors the main process; the interface itself still flips. The main entry
+  now also gets `lang=en-US`, which keeps the frame left-to-right while the payload
+  keeps directing Hebrew text per block. Re-run the installer to apply it to an
+  already patched Claude.
+
 ## [0.6.1] — 2026-08-03
 
 ### Fixed
