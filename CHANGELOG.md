@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2] — 2026-12-11
+
 ### Fixed
 - **Claude Desktop 19 no longer moves the sidebar to the right on Hebrew/Arabic
   Windows.** Starting with v19.9903.0, Claude mirrors its whole frame when the app
